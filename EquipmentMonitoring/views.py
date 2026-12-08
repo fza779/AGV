@@ -4,16 +4,22 @@ import json
 
 import pandas as pd
 from django.db.models import Avg, Count
+from django.utils import timezone
 from rest_framework import mixins, status, viewsets
+from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import EquipmentDiagnosisRecord
+from .models import EquipmentDiagnosisRecord, Tool, ToolChangeRecord
 from .serializers import (
     EquipmentDiagnosisRecordListSerializer,
     EquipmentDiagnosisRecordSerializer,
+    ToolSerializer,
+    ToolChangeRecordSerializer,
 )
+from .services_tool import (ToolError, complete_change, create_change_task, create_return_task,
+                            recommend, sync_from_diagnosis)
 from .services import (
     EquipmentMonitoringError,
     available_datasets,
@@ -177,6 +183,23 @@ class EquipmentDiagnoseView(APIView):
         try:
             records, source, data_source = _records_from_request(request)
             equipment_code = str(request.data.get("equipment_code") or "CNC-01")
+            from Operations.models import WorkOrder
+            from Operations.services import (
+                actor_from_request,
+                ensure_default_site,
+                ensure_equipment,
+                record_equipment_result,
+                trace_id_from_request,
+            )
+
+            work_order = None
+            raw_work_order = request.data.get("work_order_id")
+            if raw_work_order not in (None, "", "null"):
+                try:
+                    work_order = WorkOrder.objects.get(pk=int(raw_work_order))
+                except (TypeError, ValueError, WorkOrder.DoesNotExist) as exc:
+                    raise EquipmentMonitoringError("关联工单不存在。") from exc
+            equipment = ensure_equipment(equipment_code, ensure_default_site())
             # 显式传入优先；否则沿用 _records_from_request 推断出的同源数据集
             data_source = str(request.data.get("data_source") or data_source)
             model_type = str(request.data.get("model_type") or "auto")
@@ -185,6 +208,13 @@ class EquipmentDiagnoseView(APIView):
                 worn_threshold = float(request.data.get("worn_threshold") or 0.6)
             except (TypeError, ValueError):
                 worn_threshold = 0.6
+            # 异常告警阈值：显式传入则覆盖验证集调优值
+            try:
+                alert_threshold = float(request.data["alert_threshold"])
+                if not 0.0 < alert_threshold < 1.0:
+                    alert_threshold = None
+            except (KeyError, TypeError, ValueError):
+                alert_threshold = None
             result = diagnose_equipment(
                 records,
                 equipment_code=equipment_code,
@@ -192,12 +222,15 @@ class EquipmentDiagnoseView(APIView):
                 model_type=model_type,
                 use_smote=use_smote,
                 worn_threshold=worn_threshold,
+                alert_threshold=alert_threshold,
             )
         except EquipmentMonitoringError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         record = EquipmentDiagnosisRecord.objects.create(
             equipment_code=equipment_code,
+            equipment=equipment,
+            work_order=work_order,
             source=source,
             sample_count=result["sample_count"],
             predicted_state=result["predicted_state"],
@@ -208,10 +241,22 @@ class EquipmentDiagnoseView(APIView):
             series=result["series"],
             model_metrics=result["model_metrics"],
         )
+        record_equipment_result(
+            record,
+            actor=actor_from_request(request),
+            trace_id=trace_id_from_request(request),
+        )
+        # 换刀闭环第一环：诊断出的磨损写回在机刀具，供「刀具与换刀」判断
+        tool_updates = sync_from_diagnosis(
+            equipment, result.get("feature_summary"), result.get("series")
+        )
         return Response(
             {
                 "success": True,
                 "record_id": record.id,
+                "work_order_id": work_order.id if work_order else None,
+                "work_order_no": work_order.order_no if work_order else "",
+                "tool_updates": tool_updates,
                 **result,
             }
         )
@@ -234,9 +279,108 @@ class EquipmentRecordViewSet(
         return EquipmentDiagnosisRecordSerializer
 
     def get_queryset(self):
-        queryset = EquipmentDiagnosisRecord.objects.all()
+        queryset = EquipmentDiagnosisRecord.objects.select_related(
+            "equipment", "work_order"
+        ).all()
         for field in ("equipment_code", "predicted_state", "source"):
             value = self.request.query_params.get(field)
             if value:
                 queryset = queryset.filter(**{field: value})
+        work_order = self.request.query_params.get("work_order")
+        if work_order:
+            queryset = queryset.filter(work_order_id=work_order)
         return queryset
+
+class ToolViewSet(viewsets.ModelViewSet):
+    """刀具档案 + 换刀闭环动作。"""
+
+    serializer_class = ToolSerializer
+    queryset = Tool.objects.select_related("equipment").all()
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        equipment = self.request.query_params.get("equipment")
+        if equipment:
+            queryset = queryset.filter(equipment_id=equipment)
+        state = self.request.query_params.get("status")
+        if state:
+            queryset = queryset.filter(status=state)
+        return queryset
+
+    @action(detail=True, methods=["post"])
+    def advice(self, request, pk=None):
+        tool = self.get_object()
+        try:
+            payload = recommend(tool, request.data.get("next_task_minutes", 90))
+        except ToolError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        data = ToolSerializer(tool).data
+        return Response({"tool": data, **payload, "generated_at": timezone.now().isoformat()})
+
+    @action(detail=True, methods=["post"], url_path="dispatch")
+    def dispatch_task(self, request, pk=None):
+        tool = self.get_object()
+        try:
+            task, record = create_change_task(
+                tool,
+                actor=str(request.data.get("actor") or "operator"),
+                notes=str(request.data.get("notes") or ""),
+                work_order_id=request.data.get("work_order_id"),
+            )
+        except ToolError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        from SchedulingDecision.serializers import TransportTaskSerializer
+
+        return Response(
+            {
+                "tool": ToolSerializer(tool).data,
+                "task": TransportTaskSerializer(task, context={"request": request}).data,
+                "record": ToolChangeRecordSerializer(record).data,
+                "detail": "已生成新刀配送任务，可在调度中心派车",
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @action(detail=True, methods=["post"])
+    def change(self, request, pk=None):
+        tool = self.get_object()
+        record = complete_change(tool, actor=str(request.data.get("actor") or "operator"))
+        return Response(
+            {
+                "record": ToolChangeRecordSerializer(record).data if record else None,
+                "tools": ToolSerializer(
+                    Tool.objects.filter(code__in=[
+                        record.old_tool.code if record and record.old_tool else "",
+                        record.new_tool.code if record and record.new_tool else "",
+                    ]), many=True
+                ).data,
+                "detail": "换刀完成：旧刀下机，新刀装上",
+            }
+        )
+
+
+class ToolChangeRecordViewSet(viewsets.ReadOnlyModelViewSet):
+    """换刀记录：谁、何时、旧刀磨损、新旧刀编号、物流任务号。"""
+
+    serializer_class = ToolChangeRecordSerializer
+    queryset = ToolChangeRecord.objects.select_related(
+        "equipment", "old_tool", "new_tool"
+    ).all()
+
+    @action(detail=True, methods=["post"], url_path="return")
+    def return_tool(self, request, pk=None):
+        record = self.get_object()
+        try:
+            task = create_return_task(record, actor=str(request.data.get("actor") or "operator"))
+        except ToolError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        from SchedulingDecision.serializers import TransportTaskSerializer
+
+        return Response(
+            {
+                "record": ToolChangeRecordSerializer(record).data,
+                "task": TransportTaskSerializer(task, context={"request": request}).data,
+                "detail": "已生成旧刀回收任务",
+            },
+            status=status.HTTP_201_CREATED,
+        )

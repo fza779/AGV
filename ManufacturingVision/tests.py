@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -14,7 +15,18 @@ from rest_framework.test import APIClient
 
 from . import datasets
 from .models import VisionRecord
-from .services import analyze_crack, analyze_workpiece
+from .services import (
+    _skeletonize_binary,
+    analyze_crack,
+    analyze_workpiece,
+    refine_crack_mask,
+)
+from .services_defect import available as defect_available
+from .services_defect_localization import (
+    _merge_boxes,
+    _should_join_collinear,
+    locate_defect,
+)
 from .services_supervised import supervised_available
 
 
@@ -75,6 +87,57 @@ class CrackAlgorithmTests(TestCase):
         self.assertNotIn("unknown_key", analysis["params"])
         self.assertEqual(analysis["result"], "normal")
 
+    def test_mask_postprocess_returns_one_pixel_skeleton_then_calibrated_width(self):
+        binary = np.zeros((80, 120), np.uint8)
+        cv2.line(binary, (15, 20), (100, 60), 1, 7)
+        skeleton = _skeletonize_binary(binary)
+        self.assertTrue(skeleton.any())
+        self.assertLessEqual(cv2.connectedComponents(skeleton)[0], 2)
+        self.assertLess(
+            np.count_nonzero(skeleton),
+            np.count_nonzero(binary),
+        )
+
+        response = cv2.GaussianBlur(binary.astype(np.float32) * 0.8, (5, 5), 0)
+        refined, boxes = refine_crack_mask(
+            response,
+            {
+                "mask_threshold_ratio": 0.5,
+                "mask_close_kernel": 3,
+                "mask_skeleton": True,
+                "mask_min_aspect": 1.5,
+                "mask_border_margin": 0,
+                "mask_dilation": 2,
+            },
+        )
+        self.assertTrue(refined.any())
+        self.assertTrue(boxes)
+        self.assertGreater(np.count_nonzero(refined), np.count_nonzero(skeleton))
+
+    def test_mask_postprocess_legacy_fallback_and_sanitization(self):
+        response = np.zeros((30, 30), np.float32)
+        response[10:20, 15] = 0.6
+        mask, boxes = refine_crack_mask(
+            response,
+            {
+                "mask_threshold_ratio": 0,
+                "vessel_threshold": 0.55,
+                "mask_close_kernel": 2,
+                "mask_skeleton": False,
+                "mask_min_aspect": 1.0,
+                "mask_border_margin": -2,
+                "mask_dilation": 20,
+            },
+        )
+        self.assertTrue(mask.any())
+        self.assertTrue(boxes)
+        analysis = analyze_crack(
+            _cracked_canvas(),
+            {"mask_close_kernel": 2, "mask_dilation": 20},
+        )
+        self.assertEqual(analysis["params"]["mask_close_kernel"], 3)
+        self.assertEqual(analysis["params"]["mask_dilation"], 8)
+
 
 class WorkpieceAlgorithmTests(TestCase):
     def test_shape_labels(self):
@@ -84,6 +147,63 @@ class WorkpieceAlgorithmTests(TestCase):
                 self.assertEqual(analysis["count"], 1)
                 self.assertEqual(analysis["objects"][0]["label"], shape)
                 self.assertGreater(analysis["objects"][0]["score"], 0.5)
+
+
+class DefectLocalizationTests(TestCase):
+    def test_collinear_fragments_are_joined(self):
+        left = [19, 82, 29, 93]
+        right = [24, 11, 20, 67]
+        self.assertTrue(_should_join_collinear(left, right))
+        merged = _merge_boxes(
+            [
+                {"box": left, "score": 0.8, "area_ratio": 0.01},
+                {"box": right, "score": 0.7, "area_ratio": 0.01},
+            ],
+            join_collinear=True,
+        )
+        self.assertEqual(len(merged), 1)
+        self.assertGreaterEqual(merged[0]["box"][3], 160)
+
+    def test_long_scratches_are_enclosed_by_continuous_boxes(self):
+        image = np.full((256, 256, 3), 48, np.uint8)
+        cv2.line(image, (78, 18), (82, 238), (225, 225, 225), 3, cv2.LINE_AA)
+        cv2.line(image, (184, 24), (179, 231), (210, 210, 210), 2, cv2.LINE_AA)
+        located = locate_defect(
+            image,
+            predicted_class="scratches",
+            confidence=0.96,
+        )
+        boxes = located["boxes"]
+        self.assertTrue(boxes)
+        self.assertTrue(
+            any(
+                box[0] <= 78
+                and box[0] + box[2] >= 84
+                and box[1] <= 30
+                and box[1] + box[3] >= 220
+                for box in boxes
+            )
+        )
+
+    def test_patches_use_one_overall_region_but_pitted_can_keep_multiple(self):
+        image = np.full((256, 256, 3), 215, np.uint8)
+        cv2.rectangle(image, (28, 42), (86, 104), (55, 55, 55), -1)
+        cv2.rectangle(image, (158, 146), (220, 214), (62, 62, 62), -1)
+        patch_result = locate_defect(
+            image,
+            predicted_class="patches",
+            confidence=0.97,
+        )
+        self.assertEqual(len(patch_result["boxes"]), 1)
+
+        pitted_result = locate_defect(
+            image,
+            predicted_class="pitted",
+            confidence=0.97,
+        )
+        boxes = pitted_result["boxes"]
+        self.assertGreaterEqual(len(boxes), 2)
+        self.assertLessEqual(len(boxes), 5)
 
 
 class DatasetAccessTests(TestCase):
@@ -99,6 +219,16 @@ class DatasetAccessTests(TestCase):
         group, name = datasets.split_sample("crack/exp1_num_3191.jpg")
         self.assertEqual(group, "crack")
         self.assertEqual(name, "exp1_num_3191.jpg")
+
+    def test_neu_group_has_samples_and_labels(self):
+        samples = datasets.list_samples(datasets.NEU)
+        self.assertEqual(len(samples), 120)
+        labels = datasets.load_neu_labels()
+        self.assertEqual(set(labels), set(samples))
+        self.assertEqual(
+            {item["class"] for item in labels.values()},
+            {"crazing", "inclusion", "patches", "pitted", "rolled-in", "scratches"},
+        )
 
 
 class VisionApiTests(TestCase):
@@ -212,6 +342,157 @@ class VisionApiTests(TestCase):
         payload = self.client.get("/api/vision/samples/").json()
         for group in datasets.SAMPLE_GROUPS:
             self.assertIn(group, payload["samples"])
+
+    def test_defect_sample_endpoint(self):
+        if not defect_available():
+            self.skipTest("NEU 权重未就绪")
+        samples = datasets.list_samples(datasets.NEU)
+        if not samples:
+            self.skipTest("NEU 样例缺失")
+        name = samples[0]
+        response = self.client.post(
+            "/api/vision/algo/defect/",
+            {"sample": f"neu/{name}"},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertIn("predicted_class", payload)
+        truth = datasets.load_neu_labels()[name]
+        self.assertEqual(payload.get("ground_truth_class"), truth["class"])
+        self.assertIn("match", payload)
+        self.assertEqual(payload["task_type"], "defect")
+        self.assertIn(payload["verdict"], {"defect", "uncertain"})
+        self.assertTrue(payload["tta"])
+        self.assertEqual(payload["tta_views"], 4)
+        self.assertTrue(payload["record_id"])
+        record = VisionRecord.objects.get(pk=payload["record_id"])
+        self.assertEqual(record.task_type, VisionRecord.TaskType.DEFECT)
+        self.assertTrue(record.input_image.name)
+        self.assertTrue(record.result_image.name)
+
+    def test_defect_six_class_samples_have_red_boxes_and_records(self):
+        if not defect_available():
+            self.skipTest("NEU 权重未就绪")
+        samples = datasets.list_samples(datasets.NEU)
+        labels = datasets.load_neu_labels()
+        if not samples:
+            self.skipTest("NEU 样例缺失")
+        representatives = {}
+        for name in samples:
+            representatives.setdefault(labels[name]["class"], name)
+        self.assertEqual(len(representatives), 6)
+
+        for index, (expected_class, name) in enumerate(representatives.items(), start=1):
+            with self.subTest(expected_class=expected_class):
+                response = self.client.post(
+                    "/api/vision/algo/defect/",
+                    {"sample": f"neu/{name}"},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200)
+                payload = response.json()
+                self.assertEqual(payload["raw_predicted_class"], expected_class)
+                self.assertEqual(payload["verdict"], "defect")
+                self.assertGreaterEqual(len(payload["boxes"]), 1)
+                self.assertLessEqual(len(payload["boxes"]), 5)
+                for x, y, width, height in payload["boxes"]:
+                    self.assertGreaterEqual(x, 0)
+                    self.assertGreaterEqual(y, 0)
+                    self.assertGreater(width, 0)
+                    self.assertGreater(height, 0)
+                    self.assertLessEqual(x + width, payload["width"])
+                    self.assertLessEqual(y + height, payload["height"])
+
+                record = VisionRecord.objects.get(pk=payload["record_id"])
+                result_image = cv2.imread(record.result_image.path)
+                self.assertIsNotNone(result_image)
+                red = (
+                    (result_image[:, :, 2] > 170)
+                    & (result_image[:, :, 2] > result_image[:, :, 1] * 1.4)
+                    & (result_image[:, :, 2] > result_image[:, :, 0] * 1.4)
+                )
+                self.assertTrue(red.any())
+
+    def test_defect_low_confidence_is_uncertain_and_still_saved(self):
+        low_confidence = {
+            "task": "defect_classification",
+            "model": "mock",
+            "weights": None,
+            "predicted_class": "scratches",
+            "predicted_label": "划痕",
+            "confidence": 0.41,
+            "top3": [
+                {"class": "scratches", "label": "划痕", "probability": 0.41},
+                {"class": "crazing", "label": "龟裂（网状裂纹）", "probability": 0.39},
+            ],
+            "probabilities": {
+                "crazing": 0.39,
+                "inclusion": 0.05,
+                "patches": 0.05,
+                "pitted": 0.05,
+                "rolled-in": 0.05,
+                "scratches": 0.41,
+            },
+            "is_line_like": True,
+            "note": "",
+        }
+        upload = SimpleUploadedFile(
+            "unknown.png",
+            _encode_png(np.full((180, 220, 3), 128, np.uint8)),
+            "image/png",
+        )
+        with mock.patch(
+            "ManufacturingVision.views_algo.classify_defect",
+            return_value=low_confidence,
+        ):
+            response = self.client.post(
+                "/api/vision/algo/defect/",
+                {"image": upload},
+                format="multipart",
+            )
+        self.assertEqual(response.status_code, 200)
+        payload = response.json()
+        self.assertEqual(payload["verdict"], "uncertain")
+        self.assertEqual(payload["predicted_label"], "不属于6类缺陷或无缺陷，请人工复核")
+        self.assertEqual(payload["boxes"], [])
+        record = VisionRecord.objects.get(pk=payload["record_id"])
+        self.assertEqual(record.verdict, "uncertain")
+        self.assertTrue(record.result_image.name)
+
+    def test_defect_record_filter_detail_and_delete(self):
+        if not defect_available():
+            self.skipTest("NEU 权重未就绪")
+        sample = datasets.list_samples(datasets.NEU)[0]
+        response = self.client.post(
+            "/api/vision/algo/defect/",
+            {"sample": f"neu/{sample}"},
+            content_type="application/json",
+        )
+        payload = response.json()
+        record_id = payload["record_id"]
+
+        listing = self.client.get("/api/vision/records/?task_type=defect&page=1").json()
+        self.assertEqual(listing["count"], 1)
+        self.assertEqual(listing["results"][0]["task_type"], "defect")
+        self.assertTrue(listing["results"][0]["verdict_display"])
+
+        detail = self.client.get(f"/api/vision/records/{record_id}/")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["id"], record_id)
+        self.assertTrue(detail.json()["result_image_url"])
+
+        record = VisionRecord.objects.get(pk=record_id)
+        input_path = Path(record.input_image.path)
+        result_path = Path(record.result_image.path)
+        self.assertTrue(input_path.is_file())
+        self.assertTrue(result_path.is_file())
+        self.assertEqual(
+            self.client.delete(f"/api/vision/records/{record_id}/").status_code,
+            204,
+        )
+        self.assertFalse(input_path.exists())
+        self.assertFalse(result_path.exists())
 
     def test_sample_image_endpoint(self):
         samples = datasets.list_samples(datasets.CRACK)

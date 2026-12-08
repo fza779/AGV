@@ -26,8 +26,10 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from . import datasets
 from .services_supervised import segment_crack, status as deepcrack_status
 from .services_defect import classify_defect, status as defect_status
+from .services_detector import status as detector_status
 from .services_algo import (
     anomalib_available,
     build_dataset_from_project,
@@ -89,6 +91,8 @@ class AlgoStatusView(APIView):
         return Response({
             "anomalib": anomalib_available(),
             "deepcrack": deepcrack_status(),
+            "defect": defect_status(),
+            "detector": detector_status(),
             "dataset": {k: len(v) for k, v in paths.items()},
             "install": "pip install -e ./vendor/anomalib",
         })
@@ -156,7 +160,7 @@ class DeepCrackSegmentView(APIView):
         try:
             result = segment_crack(tmp_path,
                                    device=request.data.get("device") or "cpu",
-                                   threshold=float(request.data.get("threshold") or 0.5))
+                                   threshold=float(request.data.get("threshold") or 0.84))
             result.pop("mask_png_bytes", None)      # 二进制不进 JSON
         except RuntimeError as exc:
             return Response({"detail": str(exc), **deepcrack_status()},
@@ -184,10 +188,17 @@ class DefectClassifyView(APIView):
     def post(self, request):
         import time
 
-        from .views import _resolve_input
+        from .views import (
+            _apply_quality_link,
+            _resolve_input,
+            _resolve_quality_result,
+            _resolve_work_order,
+            _save_record,
+        )
 
         try:
-            image, _source, _name = _resolve_input(request)
+            image, source, name = _resolve_input(request)
+            work_order = _resolve_work_order(request)
         except ValueError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -207,4 +218,46 @@ class DefectClassifyView(APIView):
             "width": int(image.shape[1]),
             "height": int(image.shape[0]),
         })
+        try:
+            quality_result = _resolve_quality_result(
+                request, fallback="fail" if work_order else "not_assessed"
+            )
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        analysis = {
+            "result": result.get("predicted_class", "defect"),
+            "count": 1,
+            "elapsed_ms": result["elapsed_ms"],
+            "params": {},
+            "width": result["width"],
+            "height": result["height"],
+        }
+        record = _save_record(
+            "defect",
+            source,
+            name,
+            image,
+            image,
+            analysis,
+            [{"class": result.get("predicted_class"), "label": result.get("predicted_label")}],
+            work_order=work_order,
+            quality_result=quality_result,
+        )
+        _apply_quality_link(request, record, quality_result)
+        result.update({
+            "record_id": record.id,
+            "input_image_url": record.input_image.url,
+            "image_url": record.result_image.url,
+            "work_order_id": work_order.id if work_order else None,
+            "work_order_no": work_order.order_no if work_order else "",
+            "quality_result": quality_result,
+        })
+        if str(source) == "dataset" and str(name).startswith("neu/"):
+            truth = datasets.load_neu_labels().get(os.path.basename(str(name)))
+            if truth:
+                result.update({
+                    "ground_truth_class": truth["class"],
+                    "ground_truth_label": truth["label"],
+                    "match": result.get("predicted_class") == truth["class"],
+                })
         return Response(result)

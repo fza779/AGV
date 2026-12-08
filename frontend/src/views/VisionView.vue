@@ -1,13 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import { api } from '../api'
 
 const emit = defineEmits(['notify'])
+const route = useRoute()
 
 const MODES = [
   { key: 'crack', label: '表面裂纹检测', groups: ['crack', 'free'] },
-  { key: 'defect', label: '缺陷类型识别（NEU 6类）', groups: ['crack'] },
-  { key: 'workpiece', label: '工件识别', groups: ['workpiece'] },
+  { key: 'defect', label: '缺陷检测（定位 + 分类）', groups: ['neu', 'crack', 'free', 'workpiece'], requires: 'detector' },
 ]
 const SHAPE_LABELS = {
   circle: '圆形', triangle: '三角形', square: '正方形',
@@ -25,37 +26,65 @@ const objectUrl = ref('')
 const samples = ref({ crack: [], free: [], workpiece: [] })
 const datasetSummary = ref({})
 const overview = ref({})
+const algoStatus = ref(null)
 const records = ref([])
 const recordFilter = ref('')
+const workOrders = ref([])
+const selectedWorkOrderId = ref('')
 
+const showParams = ref(false)
 const running = ref(false)
 const loadingRecords = ref(false)
 const error = ref('')
 const result = ref(null)
 
-const crackAlgorithm = ref('deepcrack')
-const deepcrackParams = ref({ algorithm: 'deepcrack', threshold: 0.5, min_area: 8, min_coverage: 0.0002, max_side: 512 })
-const frangiParams = ref({ algorithm: 'frangi', score_threshold: 0.54, vessel_threshold: 0.55, min_aspect: 2.5, mask_dilation: 2 })
+const crackAlgorithm = ref('frangi')
+const deepcrackParams = ref({ algorithm: 'deepcrack', threshold: 0.84, min_area: 8, min_coverage: 0.0002, max_side: 512 })
+const frangiParams = ref({
+  algorithm: 'frangi',
+  // mt 157 张实测（agv_fix/视觉阈值评估报告.md）：
+  //   0.54/0.55 → F1 0.8235、正常图误报 13%
+  //   0.354/0.355 → F1 0.6257、正常图误报 66%（回归，已回退）
+  score_threshold: 0.54,
+  vessel_threshold: 0.55,
+  min_aspect: 2.5,
+  mask_threshold_ratio: 0.575,
+  mask_close_kernel: 3,
+  mask_skeleton: false,
+  mask_dilation: 3,
+})
 const workpieceParams = ref({ min_area: 300, approx_epsilon: 0.02, morph_kernel: 5 })
+// 缺陷检测（YOLOv8n）：一次给出外接框 + 类别 + 置信度
+const detectorParams = ref({ conf: 0.25, iou: 0.45 })
 
 const currentMode = computed(() => MODES.find((item) => item.key === mode.value) || MODES[0])
+const detectorAvailable = computed(() => Boolean(algoStatus.value?.detector?.available))
+const detectorModel = computed(() => algoStatus.value?.detector?.model || 'YOLOv8n')
+const defectAvailable = computed(() => Boolean(algoStatus.value?.defect?.available))
+const defectAccuracy = computed(() => algoStatus.value?.defect?.test_accuracy)
+const defectAccuracyText = computed(() =>
+  defectAccuracy.value ? `${(defectAccuracy.value * 100).toFixed(1)}%` : '未训练')
+const deepcrackAvailable = computed(() => Boolean(algoStatus.value?.deepcrack?.weights_found))
+const modeAvailable = (item) => !item.requires || Boolean(algoStatus.value?.[item.requires]?.available)
+const currentModeReady = computed(() => {
+  if (!modeAvailable(currentMode.value)) return false
+  if (mode.value === 'crack' && crackAlgorithm.value === 'deepcrack') return deepcrackAvailable.value
+  return true
+})
 const groups = computed(() => currentMode.value.groups)
 const activeSamples = computed(() => samples.value[sampleGroup.value] || [])
 const activeParams = computed(() => {
-  if (mode.value === 'defect') return {}
+  if (mode.value === 'defect') return detectorParams.value
   if (mode.value === 'crack') {
     return crackAlgorithm.value === 'deepcrack' ? deepcrackParams.value : frangiParams.value
   }
   return workpieceParams.value
 })
-const canRun = computed(() => (sourceKind.value === 'upload' ? !!file.value : !!sampleName.value))
+const canRun = computed(() => currentModeReady.value
+  && (sourceKind.value === 'upload' ? !!file.value : !!sampleName.value))
 const datasetCounts = computed(() => {
   const summary = datasetSummary.value || {}
-  return `${summary.crack || 0} / ${summary.free || 0} / ${summary.workpiece || 0}`
-})
-const datasetNote = computed(() => {
-  const summary = datasetSummary.value || {}
-  return `数据集：MT_Crack ${summary.crack || 0} 张（含标注掩码）· MT_Free 无缺陷 ${summary.free || 0} 张 · 合成几何工件 ${summary.workpiece || 0} 张`
+  return `${summary.crack || 0} / ${summary.free || 0} / ${summary.workpiece || 0} / ${summary.neu || 0}`
 })
 const previewUrl = computed(() => {
   if (sourceKind.value === 'upload') return objectUrl.value
@@ -63,6 +92,7 @@ const previewUrl = computed(() => {
   return api.visionSampleImageUrl(sampleGroup.value, sampleName.value)
 })
 const objects = computed(() => result.value?.objects || [])
+const linkableWorkOrders = computed(() => workOrders.value.filter((item) => !['completed', 'cancelled'].includes(item.status)))
 
 watch(mode, () => {
   sampleGroup.value = groups.value[0]
@@ -123,6 +153,15 @@ async function loadOverview() {
   }
 }
 
+async function loadAlgoStatus() {
+  try {
+    algoStatus.value = await api.visionAlgoStatus()
+  } catch {
+    // 状态接口不可用时按“都未就绪”处理，避免误启用需要权重的任务。
+    algoStatus.value = null
+  }
+}
+
 async function loadRecords() {
   loadingRecords.value = true
   try {
@@ -131,6 +170,18 @@ async function loadRecords() {
     notify(`检测记录加载失败：${err.message}`, 'error')
   } finally {
     loadingRecords.value = false
+  }
+}
+
+async function loadWorkOrders() {
+  try {
+    workOrders.value = await api.workOrders()
+    const requestedWorkOrder = String(route.query.work_order || '')
+    if (requestedWorkOrder && workOrders.value.some((item) => String(item.id) === requestedWorkOrder)) {
+      selectedWorkOrderId.value = requestedWorkOrder
+    }
+  } catch {
+    workOrders.value = []
   }
 }
 
@@ -145,18 +196,26 @@ async function runDetect() {
       payload = new FormData()
       payload.append('image', file.value)
       payload.append('params', JSON.stringify(params))
+      if (selectedWorkOrderId.value) payload.append('work_order_id', String(selectedWorkOrderId.value))
     } else {
-      payload = { sample: `${sampleGroup.value}/${sampleName.value}`, params }
+      payload = {
+        sample: `${sampleGroup.value}/${sampleName.value}`,
+        params,
+        work_order_id: selectedWorkOrderId.value || null,
+      }
     }
     if (mode.value === 'defect') {
-      result.value = await api.visionDefect(payload)
+      result.value = await api.visionDetectDefect(payload)
     } else {
       result.value = mode.value === 'crack'
         ? await api.visionCrack(payload)
         : await api.visionDetect(payload)
     }
-    notify(`检测完成，用时 ${result.value.elapsed_ms} ms`)
+    notify(result.value.work_order_no
+      ? `检测完成并已关联工单 ${result.value.work_order_no}`
+      : `检测完成，用时 ${result.value.elapsed_ms} ms`)
     await loadOverview()
+    await loadWorkOrders()
     if (records.value.length) await loadRecords()
   } catch (err) {
     error.value = err.message
@@ -186,6 +245,8 @@ function openRecords() {
 onMounted(() => {
   loadSamples()
   loadOverview()
+  loadAlgoStatus()
+  loadWorkOrders()
 })
 
 onUnmounted(() => {
@@ -198,7 +259,6 @@ onUnmounted(() => {
     <div class="panel-head">
       <div>
         <div class="panel-title">视觉检测</div>
-        <div class="panel-desc">DeepCrack 监督分割（默认）+ Frangi 传统方法回退：任务 4 表面裂纹检测（MT 数据集）与任务 5 几何工件识别（合成数据集）</div>
       </div>
       <div class="toolbar-right">
         <button class="btn btn-sm" :class="{ 'btn-primary': subTab === 'detect' }" @click="subTab = 'detect'">在线检测</button>
@@ -213,17 +273,19 @@ onUnmounted(() => {
         <div class="mini-stat panel"><span>平均耗时</span><strong>{{ overview.average_elapsed_ms || 0 }} ms</strong></div>
         <div class="mini-stat panel"><span>内置数据集</span><strong class="vision-mini-value">{{ datasetCounts }}</strong></div>
       </div>
-      <div class="muted small mt-12">{{ datasetNote }}</div>
 
       <div v-if="subTab === 'detect'" class="grid vision-grid mt-16">
         <section class="panel">
-          <div class="panel-head"><div><div class="panel-title">检测配置</div><div class="panel-desc">支持内置数据集样例或本地上传图片</div></div></div>
+          <div class="panel-head"><div><div class="panel-title">检测配置</div></div></div>
           <div class="panel-body">
             <div class="form-grid">
               <div class="field">
                 <label>检测任务</label>
                 <select v-model="mode" class="select">
-                  <option v-for="item in MODES" :key="item.key" :value="item.key">{{ item.label }}</option>
+                  <option v-for="item in MODES" :key="item.key" :value="item.key"
+                          :disabled="!modeAvailable(item)">
+                    {{ item.label }}{{ modeAvailable(item) ? '' : '（权重未就绪）' }}
+                  </option>
                 </select>
               </div>
               <div class="field">
@@ -233,12 +295,19 @@ onUnmounted(() => {
                   <option value="upload">本地上传图片</option>
                 </select>
               </div>
+              <div class="field full">
+                <label>关联生产工单（可选）</label>
+                <select v-model="selectedWorkOrderId" class="select">
+                  <option value="">不关联工单，仅保存检测记录</option>
+                  <option v-for="order in linkableWorkOrders" :key="order.id" :value="order.id">{{ order.order_no }} · {{ order.title }} · {{ order.status_display }}</option>
+                </select>
+              </div>
               <template v-if="sourceKind === 'dataset'">
                 <div class="field">
                   <label>样例分组</label>
                   <select v-model="sampleGroup" class="select">
                     <option v-for="group in groups" :key="group" :value="group">
-                      {{ group === 'crack' ? 'MT_Crack 有裂纹' : group === 'free' ? 'MT_Free 无缺陷' : '合成工件' }}（{{ (samples[group] || []).length }}）
+                      {{ group === 'crack' ? 'MT_Crack 有裂纹' : group === 'free' ? 'MT_Free 无缺陷' : group === 'neu' ? 'NEU 六类缺陷' : '合成工件' }}（{{ (samples[group] || []).length }}）
                     </option>
                   </select>
                 </div>
@@ -254,12 +323,23 @@ onUnmounted(() => {
                 <input class="input" type="file" accept="image/*" @change="onFileChange" />
               </div>
 
+            </div>
+
+            <div class="disclosure mt-12" :class="{ open: showParams }">
+              <button type="button" class="disclosure-head" @click="showParams = !showParams">
+              <span>
+                参数设置
+              </span>
+              <span class="caret">{{ showParams ? '收起' : '展开' }}</span>
+            </button>
+            <div v-if="showParams" class="disclosure-body">
+              <div class="form-grid single">
               <template v-if="mode === 'crack'">
                 <div class="field">
                   <label>裂纹算法</label>
                   <select v-model="crackAlgorithm" class="select">
-                    <option value="deepcrack">DeepCrack 监督分割（推荐）</option>
-                    <option value="frangi">Frangi 传统方法</option>
+                    <option value="frangi">Frangi 传统方法（推荐）</option>
+                    <option value="deepcrack">DeepCrack 监督分割（实验：需域内微调权重）</option>
                   </select>
                 </div>
               </template>
@@ -295,16 +375,33 @@ onUnmounted(() => {
                   <input v-model.number="frangiParams.min_aspect" class="input" type="number" step="0.1" min="1.2" max="8" />
                 </div>
                 <div class="field">
+                  <label>掩码相对阈值 mask_threshold_ratio</label>
+                  <input v-model.number="frangiParams.mask_threshold_ratio" class="input" type="number" step="0.025" min="0" max="1" />
+                </div>
+                <div class="field">
+                  <label>掩码闭运算核 mask_close_kernel</label>
+                  <input v-model.number="frangiParams.mask_close_kernel" class="input" type="number" step="2" min="1" max="15" />
+                </div>
+                <div class="field">
+                  <label>中心线骨架化 mask_skeleton</label>
+                  <select v-model="frangiParams.mask_skeleton" class="input">
+                    <option :value="false">关闭（标定最优）</option>
+                    <option :value="true">开启 Zhang-Suen</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label>掩码膨胀像素 mask_dilation</label>
-                  <input v-model.number="frangiParams.mask_dilation" class="input" type="number" step="1" min="0" max="5" />
+                  <input v-model.number="frangiParams.mask_dilation" class="input" type="number" step="1" min="0" max="8" />
                 </div>
               </template>
               <template v-if="mode === 'defect'">
-                <div class="field full">
-                  <div class="notice">
-                    使用 NEU 热轧带钢 <b>6 类缺陷</b> CNN（crazing / inclusion / patches / pitted / rolled-in / scratches），
-                    测试准确率 <b>98.9%</b>；该任务<b>无需调参</b>，直接点「开始检测」。
-                  </div>
+                <div class="field">
+                  <label>置信度阈值 conf</label>
+                  <input v-model.number="detectorParams.conf" class="input" type="number" step="0.05" min="0.05" max="0.95" />
+                </div>
+                <div class="field">
+                  <label>重叠抑制 IoU</label>
+                  <input v-model.number="detectorParams.iou" class="input" type="number" step="0.05" min="0.1" max="0.9" />
                 </div>
               </template>
               <template v-if="mode === 'workpiece'">
@@ -321,6 +418,18 @@ onUnmounted(() => {
                   <input v-model.number="workpieceParams.morph_kernel" class="input" type="number" step="2" min="1" max="15" />
                 </div>
               </template>
+              </div>
+            </div>
+
+            </div>
+
+            <div v-if="mode === 'defect' && !detectorAvailable" class="notice mt-12">
+              缺陷检测权重未就绪（runs/neu_yolo_runs/train/weights/best.pt）。
+              请先训练 YOLOv8n 检测器，或改选裂纹检测。
+            </div>
+            <div v-if="mode === 'crack' && crackAlgorithm === 'deepcrack' && !deepcrackAvailable"
+                 class="notice mt-12">
+              未找到 DeepCrack 权重（models/deepcrack.pth），本次请求将自动回退到 Frangi。
             </div>
 
             <div class="toolbar-row mt-16">
@@ -338,8 +447,8 @@ onUnmounted(() => {
 
         <section class="panel">
           <div class="panel-head">
-            <div><div class="panel-title">检测结果</div><div class="panel-desc">左侧原图，右侧为算法标注后的结果图</div></div>
-            <span v-if="result" class="tag">{{ result.task_type === 'crack' ? '裂纹检测' : result.task_type === 'defect' ? '缺陷识别' : '工件识别' }}</span>
+            <div><div class="panel-title">检测结果</div></div>
+            <span v-if="result" class="tag">{{ result.task_type === 'crack' ? '裂纹检测' : result.task_type === 'defect' ? '缺陷检测' : '工件识别' }}</span>
           </div>
           <div class="panel-body">
             <div class="vision-compare">
@@ -376,28 +485,41 @@ onUnmounted(() => {
             </template>
 
             <template v-else-if="result && result.task_type === 'defect'">
-              <div class="notice mt-16" :class="result.is_line_like ? 'warning' : 'success'">
-                <strong>判定：{{ result.predicted_label }}</strong>
-                <span>（置信度 {{ (result.confidence * 100).toFixed(1) }}%）</span>
-                <span v-if="result.is_line_like"> · 线状缺陷，建议再做裂纹分割定位</span>
+              <div class="notice mt-16" :class="result.count ? 'warning' : 'success'">
+                <strong v-if="result.count">
+                  判定：检出 {{ result.count }} 处缺陷（主类 {{ result.objects[0].label }}）
+                </strong>
+                <strong v-else>判定：未检出缺陷</strong>
+                <span v-if="result.count">（最高置信度 {{ (result.objects[0].confidence * 100).toFixed(1) }}%）</span>
               </div>
               <div class="grid metric-grid mt-16">
-                <div class="optimization-metric"><span>缺陷类型</span><strong>{{ result.predicted_class }}</strong></div>
-                <div class="optimization-metric"><span>中文</span><strong>{{ result.predicted_label }}</strong></div>
-                <div class="optimization-metric"><span>置信度</span><strong>{{ (result.confidence * 100).toFixed(1) }}%</strong></div>
-                <div class="optimization-metric"><span>线状缺陷</span><strong>{{ result.is_line_like ? '是' : '否' }}</strong></div>
+                <div class="optimization-metric"><span>缺陷目标数</span><strong>{{ result.count }}</strong></div>
+                <div class="optimization-metric"><span>缺陷类别数</span><strong>{{ Object.keys(result.class_counts || {}).length }}</strong></div>
+                <div class="optimization-metric"><span>模型</span><strong>{{ result.model || 'YOLOv8n' }}</strong></div>
                 <div class="optimization-metric"><span>原图尺寸</span><strong>{{ result.width }}×{{ result.height }}</strong></div>
                 <div class="optimization-metric"><span>耗时</span><strong>{{ result.elapsed_ms }} ms</strong></div>
               </div>
-              <div class="mt-16">
-                <div class="cell-sub mb-8">Top-3 概率</div>
-                <div v-for="item in result.top3 || []" :key="item.class" class="defect-bar-row">
-                  <span class="defect-bar-label">{{ item.label }}</span>
-                  <div class="progress-track"><div class="progress-bar" :style="{ width: `${item.probability * 100}%` }"></div></div>
-                  <strong>{{ (item.probability * 100).toFixed(1) }}%</strong>
-                </div>
+              <div class="legend-list mt-16">
+                <span v-for="(value, key) in result.class_counts || {}" :key="key" class="tag">
+                  {{ (result.class_labels || {})[key] || key }} × {{ value }}
+                </span>
+                <span v-if="!result.count" class="cell-sub">未检出缺陷</span>
               </div>
-              <div class="notice mt-16">{{ result.note }}</div>
+              <div class="table-wrap mt-16">
+                <table>
+                  <thead><tr><th>#</th><th>类别</th><th>置信度</th><th>外接框 (x,y,w,h)</th><th>面积</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in result.objects || []" :key="item.index">
+                      <td class="mono">{{ item.index }}</td>
+                      <td><span class="cell-main">{{ item.label }}</span><span class="cell-sub mono">{{ item.class }}</span></td>
+                      <td>{{ (item.confidence * 100).toFixed(1) }}%</td>
+                      <td class="mono">{{ (item.bbox || []).join(', ') }}</td>
+                      <td>{{ Math.round(item.area || 0) }}</td>
+                    </tr>
+                    <tr v-if="!(result.objects || []).length"><td colspan="5"><div class="empty">未检出缺陷</div></td></tr>
+                  </tbody>
+                </table>
+              </div>
             </template>
 
             <template v-else-if="result">
@@ -430,7 +552,6 @@ onUnmounted(() => {
                 </table>
               </div>
             </template>
-            <div v-else class="empty mt-16">请在左侧选择图片后点击「开始检测」</div>
           </div>
         </section>
       </div>
@@ -441,6 +562,7 @@ onUnmounted(() => {
             <select v-model="recordFilter" class="select" @change="loadRecords">
               <option value="">全部类型</option>
               <option value="crack">裂纹检测</option>
+              <option value="defect">缺陷分类</option>
               <option value="workpiece">工件识别</option>
             </select>
             <button class="btn btn-sm" :disabled="loadingRecords" @click="loadRecords">
@@ -452,22 +574,24 @@ onUnmounted(() => {
         <div class="table-wrap mt-16">
           <table>
             <thead>
-              <tr><th>ID</th><th>类型</th><th>来源</th><th>输入</th><th>判定</th><th>数量</th><th>耗时</th><th>结果图</th><th>时间</th><th>操作</th></tr>
+              <tr><th>ID</th><th>工单</th><th>类型</th><th>来源</th><th>输入</th><th>判定</th><th>质检</th><th>数量</th><th>耗时</th><th>结果图</th><th>时间</th><th>操作</th></tr>
             </thead>
             <tbody>
               <tr v-for="record in records" :key="record.id">
                 <td class="mono">{{ record.id }}</td>
+                <td><RouterLink v-if="record.work_order" class="link-btn" :to="{ path: '/work-orders', query: { work_order: record.work_order } }">{{ record.work_order_no }}</RouterLink><span v-else class="muted">--</span></td>
                 <td>{{ record.task_type_display }}</td>
                 <td>{{ record.source_display }}</td>
                 <td><span class="cell-main mono small">{{ record.input_name || '--' }}</span></td>
                 <td>{{ record.verdict }}</td>
+                <td>{{ record.quality_result_display }}</td>
                 <td>{{ record.object_count }}</td>
                 <td>{{ record.elapsed_ms }} ms</td>
                 <td><img v-if="record.result_image_url" class="vision-thumb" :src="record.result_image_url" alt="结果缩略图" /></td>
                 <td class="small">{{ formatTime(record.created_at) }}</td>
                 <td><button class="btn btn-sm btn-danger" @click="removeRecord(record)">删除</button></td>
               </tr>
-              <tr v-if="!records.length"><td colspan="10"><div class="empty">暂无检测记录</div></td></tr>
+              <tr v-if="!records.length"><td colspan="12"><div class="empty">暂无检测记录</div></td></tr>
             </tbody>
           </table>
         </div>
@@ -482,7 +606,7 @@ onUnmounted(() => {
 .vision-figure { margin: 0; display: flex; flex-direction: column; gap: 6px; }
 .vision-preview {
   width: 100%; height: 240px; object-fit: contain; border-radius: 10px;
-  border: 1px solid var(--line-strong); background: rgba(0, 0, 0, 0.28);
+  border: 1px solid var(--line-strong); background: var(--track-bg-deep);
 }
 .vision-placeholder {
   height: 240px; display: flex; align-items: center; justify-content: center;
@@ -500,5 +624,5 @@ onUnmounted(() => {
 
 /* ---- 缺陷识别 top-3 概率条 ---- */
 .defect-bar-row { display: grid; grid-template-columns: 96px minmax(0, 1fr) 56px; gap: 10px; align-items: center; font-size: 12px; margin-bottom: 7px; }
-.defect-bar-label { color: #5f7179; }
+.defect-bar-label { color: var(--text-soft); }
 </style>

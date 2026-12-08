@@ -1,10 +1,11 @@
-# ManufacturingVision — 制造视觉检测模块（课程任务 4 / 5）
+# ManufacturingVision — 物件质量检测模块（视觉，课程任务 4 / 5）
 
 本应用负责课程选题 A 中的**任务 4 表面裂纹检测**与**任务 5 工件识别**，通过
-Django REST Framework 接入 `AGV` 项目，前端在 Vue3 界面中提供「视觉检测」菜单。
-任务 4 默认使用 **DeepCrack 监督式裂纹分割**（PyTorch），在缺少 PyTorch 或权重时
-自动回退到 OpenCV 传统方法（多尺度 Frangi 黑脊 + 连通域筛选）；任务 5 沿用 OpenCV
-几何工件识别。
+Django REST Framework 接入 `AGV` 项目，前端在 Vue3 界面中提供“质量 → 物件质量检测”入口。
+任务 4 默认使用 **Frangi 多尺度黑脊**（OpenCV，免训练、可解释），也可在界面上切换到
+**DeepCrack 监督式裂纹分割**（PyTorch）。官方 DeepCrack 权重在 MT 磁瓦域迁移效果较差
+（实测 F1 0.56，低于 Frangi 的 0.82），因此默认不使用它；若换成域内微调权重，可在
+`params` 中显式选择 `algorithm=deepcrack`。任务 5 沿用 OpenCV 几何工件识别。
 
 ## 1. 目录结构
 
@@ -12,6 +13,7 @@ Django REST Framework 接入 `AGV` 项目，前端在 Vue3 界面中提供「视
 ManufacturingVision/
 ├─ datasets.py                     # 数据集访问层（样例列举、路径解析、标注读取）
 ├─ services.py                     # OpenCV 算法：裂纹检测 + 工件识别（不依赖 Django）
+├─ services_defect_localization.py # NEU 六类缺陷 Grad-CAM + 局部反差红框与拒识
 ├─ crack_detection.py              # 命令行裂纹检测原型（保留 detect_crack 签名）
 ├─ models.py                       # VisionRecord 视觉检测记录表
 ├─ serializers.py / views.py / urls.py / admin.py
@@ -20,7 +22,7 @@ ManufacturingVision/
 │  ├─ generate_workpiece_dataset.py   # 生成合成几何工件数据集
 │  └─ evaluate_vision.py              # 批量评估并输出 CSV / JSON 指标
 ├─ reports/                        # 评估产物（crack_metrics / workpiece_metrics）
-├─ tests.py                        # 18 项算法 / 接口 / 命令测试
+├─ tests.py                        # 算法、接口、红框、拒识、记录与命令测试
 └─ README.md
 ```
 
@@ -55,7 +57,14 @@ ManufacturingVision/
    要求长宽比 ≥ `min_aspect`；
 5. 判定得分 `score = 0.7 × 最大脊响应 + 0.4 × 最强细长连通域得分`，
    `score ≥ score_threshold` 判为 `crack`；
-6. 定位掩码按 `mask_dilation` 向外膨胀，使预测宽度贴近人工标注宽度。
+6. 输出掩码使用“相对阈值 + 闭运算 + 宽度校准”：阈值取单图最大脊响应的
+   `mask_threshold_ratio`（默认 0.575），用 3×3 椭圆核填补小断裂，再按
+   `mask_dilation` 膨胀至人工标注的典型宽度；细长连通域筛选和 1 像素宽
+   Zhang-Suen 骨架化均可通过参数启用。
+
+图像级得分仍使用固定 `vessel_threshold` 与边界约束，因此本次掩码后处理只改变
+定位结果，不改变“有/无裂纹”的候选分数。后处理参数在 5 组固定种子的标定折上
+按键体 IoU 选择，再在同一组留出测试上评估。
 
 ### 3.2 任务 5 工件识别（`services.analyze_workpiece`）
 
@@ -67,9 +76,9 @@ ManufacturingVision/
    hexagon`，无法判定归 `unknown`；
 6. 置信分为几何规则与 `cv2.matchShapes` 相似度的启发式组合（**不是校准概率**）。
 
-### 3.3 任务 4 裂纹检测（DeepCrack 监督分割，默认）
+### 3.3 任务 4 裂纹检测（DeepCrack 监督分割，可选）
 
-默认路径调用 `services_supervised.analyze_crack_supervised`，内部流程：
+选择 DeepCrack 时调用 `services_supervised.analyze_crack_supervised`，内部流程：
 
 1. 懒加载 `deepcrack_model.CrackSegmenter`（权重查找顺序见
    `services_supervised.WEIGHT_CANDIDATES`）；
@@ -81,8 +90,55 @@ ManufacturingVision/
    `algorithm` 字段。
 
 若 PyTorch 未安装或找不到权重，接口抛出 `RuntimeError`，视图层捕获后自动回退到
-3.1 的 Frangi 方案，并在响应中标记 `fallback=true`。前端「视觉检测」页提供算法
+3.1 的 Frangi 方案，并在响应中标记 `fallback=true`。前端“物件质量检测”页提供算法
 下拉框，可显式选择 `DeepCrack` 或 `Frangi`。
+
+### 3.4 NEU 六类缺陷分类、定位与拒识（可选）
+
+`services_defect.py` 实现了一个 64×64 灰度输入的 SmallCNN（3 组 Conv-BN-ReLU-MaxPool +
+全局平均池化 + 全连接），输出 NEU 热轧带钢的六类缺陷：
+`crazing / inclusion / patches / pitted / rolled-in / scratches`。
+
+模型权重不在仓库里，需要自行训练：
+
+```powershell
+# 数据按类别分目录：<data_root>/images/<class>/*.jpg
+.\venv\Scripts\python.exe scripts\train_neu.py --data-root datasets/neu --epochs 25
+```
+
+训练产物写到 `runs/vision/neu_cnn.pt`（`runs/` 已在 `.gitignore` 中忽略）。
+未找到权重时 `/api/vision/algo/status/` 的 `defect.available` 为 `false`，
+前端会把「NEU 六类」选项置灰并提示先训练，不会弹出无意义的报错。
+
+课程组当前模型用本地 1800 张（6 类 × 300）训练，按类别分层 80/20 切分，
+验证集 360 张，最佳验证准确率 **0.9944**；逐类指标与混淆矩阵见
+`runs/vision/neu_cnn.metrics.json`。注意验证集与训练集同源，不能当成独立外部测试集。
+
+网站内置样例是 `datasets/vision/neu/` 下每类 20 张、共 120 张；
+缺陷接口支持 `{"sample": "neu/crazing_001.jpg"}`，并返回 `ground_truth_class` 与 `match`。
+
+六类分类后继续执行近似定位：
+
+1. 对最后一层 8×8 卷积特征计算目标类别 Grad-CAM；
+2. 块状类使用局部绝对反差、黑帽与顶帽响应生成候选缺陷区域；
+3. `crazing` / `scratches` 使用明暗双极性线响应和 Hough 线段检测，并合并共线断片，
+   避免只框住划痕中的几个高响应点；
+4. Grad-CAM 作为候选区域排序依据，图像响应负责收紧红框边界；
+5. 按缺陷形态自适应控制框的数量和尺度：`patches` 合并为一个覆盖整体缺陷的大框；
+   `crazing`、`pitted`、`rolled-in` 可保留多个显著区域；`scratches` / `inclusion`
+   对每个细长目标分别给贴边小框，总计最多 5 个。
+
+分类器没有 normal 类。系统根据 Top-1 置信度和 Top-1/Top-2 间隔执行安全拒识：
+低可信度结果返回固定文案“不属于6类缺陷或无缺陷，请人工复核”，不生成六类红框。
+该结果表示“需要人工复核”，**不能解释为已确认无缺陷**。
+
+拒识阈值由 `scripts/calibrate_neu_rejection.py` 校准。当前配置在 360 张 NEU 验证图
+上保留 95.28% 的已知缺陷，再从 MT_Free 和随机纹理参考样本中选择阈值：
+`min_confidence=0.6523`、`min_margin=0.3342`。跨域负样本拒识率仅用于风险评估，
+不代表真实正常钢材准确率。
+
+推理默认使用 4 视图测试增强（原图、水平翻转、±3° 旋转）并平均六类概率。
+同一验证集上，单视图分类准确率为 95.28%，测试增强后提升到 96.39%。
 
 ## 4. 接口契约
 
@@ -98,6 +154,11 @@ ManufacturingVision/
 | GET | `/api/vision/records/` | 检测记录列表（`?task_type=` / `?source=` / `?verdict=`） |
 | DELETE | `/api/vision/records/{id}/` | 删除记录，同时清理其输入图与结果图 |
 | GET | `/api/vision/overview/` | 检测次数、裂纹检出率、平均耗时、最近记录 |
+| GET | `/api/vision/algo/status/` | 深度学习依赖、权重与数据集就绪状态 |
+| POST | `/api/vision/algo/deepcrack/` | 直接调用 DeepCrack 分割 |
+| GET/POST | `/api/vision/algo/defect/` | NEU 六类分类、红框定位、拒识并保存记录（需权重） |
+| POST | `/api/vision/algo/patchcore/` | PatchCore 无监督异常检测（需 anomalib） |
+| POST | `/api/vision/algo/dataset/` | 把现有数据转成 MVTec-AD 布局 |
 
 请求支持两种模式，二选一：
 
@@ -147,7 +208,12 @@ ManufacturingVision/
 | 裂纹 | `vessel_beta` | 0.6 | Frangi 形状敏感度 |
 | 裂纹 | `min_aspect` | 2.5 | 连通域长宽比下限 |
 | 裂纹 | `score_threshold` | 0.54 | 判定裂纹的得分阈值 |
-| 裂纹 | `mask_dilation` | 2 | 结果掩码膨胀像素数 |
+| 裂纹 | `mask_threshold_ratio` | 0.575 | 掩码相对阈值，相对单图最大脊响应；设为 0 时回退固定阈值 |
+| 裂纹 | `mask_close_kernel` | 3 | 掩码闭运算核尺寸，1 表示关闭 |
+| 裂纹 | `mask_skeleton` | `false` | 是否执行 Zhang-Suen 骨架化 |
+| 裂纹 | `mask_min_aspect` | 2.5 | 掩码细长连通域长宽比下限 |
+| 裂纹 | `mask_border_margin` | 0 | 掩码边界剔除像素数；0 允许裂纹接触图像边缘 |
+| 裂纹 | `mask_dilation` | 3 | 结果掩码膨胀像素数 |
 | 工件 | `min_area` | 300 | 面积过滤下限 |
 | 工件 | `approx_epsilon` | 0.02 | 多边形逼近精度系数 |
 | 工件 | `morph_kernel` | 5 | 形态学核尺寸 |
@@ -159,8 +225,8 @@ DeepCrack 参数集中在 `services_supervised.DEEPCRACK_DEFAULTS`：
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `algorithm` | `deepcrack` | 裂纹算法选择：`deepcrack` / `frangi` |
-| `threshold` | 0.5 | 概率图二值化阈值 |
+| `algorithm` | `frangi` | 裂纹算法选择：`frangi`（默认）/ `deepcrack`（需域内权重） |
+| `threshold` | 0.72 | 概率图二值化阈值 |
 | `min_area` | 8 | 连通域最小面积（像素） |
 | `min_coverage` | 0.0002 | 判定为裂纹的最小前景覆盖率 |
 | `max_side` | 512 | 推理前长边缩放上限 |
@@ -199,11 +265,11 @@ DeepCrack 参数集中在 `services_supervised.DEEPCRACK_DEFAULTS`：
 | 精确率 | 0.7903 | — |
 | 召回率 | 0.8596 | — |
 | F1 | **0.8235** | ≥ 0.80 ✅ |
-| 平均 IoU（像素级定位） | 0.1438 | 参考 |
-| 像素精确率 | 0.5920 | 参考 |
-| 像素召回率 | 0.1540 | 参考 |
-| 召回@3px 容差 | 0.2033 | 参考 |
-| 成功定位裂纹的图片 | 44 / 57 | 参考 |
+| 平均 IoU（像素级定位） | **0.2723** | 参考 |
+| 像素精确率 | 0.3577 | 参考 |
+| 像素召回率 | 0.4911 | 参考 |
+| 召回@3px 容差 | 0.5418 | 参考 |
+| 成功定位裂纹的图片 | 49 / 57 | 参考 |
 
 混淆矩阵：TP=49、FP=13、TN=87、FN=8。
 
@@ -233,16 +299,15 @@ DeepCrack 参数集中在 `services_supervised.DEEPCRACK_DEFAULTS`：
 | 黑帽 + Otsu + 面积/伸长比 | 0.3631 | 0.5327 | 100 张负样本全部误报，纹理沟槽被当成裂纹 |
 | 局部对比度 + 边界剔除 + 细长筛选 | 0.5924 | 0.5789 | 抑制边界后仍有大量纵向纹理误报 |
 | 多尺度 Frangi 黑脊（仅最大响应） | 0.7962 | 0.7500 | 能区分“细暗线”与“宽弧纹” |
-| **黑脊 + 连通域一致性 + 参数标定** | **0.8662** | **0.8235** | 当前方案（`mask_dilation=2` 后平均 IoU 0.0385→0.1438） |
+| **黑脊 + 连通域一致性 + mask 后处理** | **0.8662** | **0.8235** | 当前方案；全量平均 IoU 0.1438→0.2723，5 组留出均值 0.1621→0.2803 |
 
 ## 8. 前端接入
 
-* `frontend/src/views/VisionView.vue`：新增「视觉检测」页面，含在线检测与检测记录
+* `frontend/src/views/VisionView.vue`：提供“物件质量检测”页面，含质检工作台与质检记录
   两个子页；支持内置样例/本地上传、参数调整、原图与结果图对比、工件明细表、
   记录筛选与删除；裂纹任务提供 DeepCrack / Frangi 算法切换，并按算法展示对应指标。
 * `frontend/src/api.js`：`request` 在 `body` 为 `FormData` 时不再强制 JSON
-  `Content-Type`；新增 `visionCrack / visionDetect / visionSamples / visionRecords /
-  deleteVisionRecord / visionOverview / visionSampleImageUrl`。
+  `Content-Type`；视觉 API 提供检测、分页记录、记录详情、删除、概览与样例图片。
 * `frontend/src/App.vue`：新增 `vision` 菜单项并渲染 `VisionView`（把原 `AgvView v-else`
   改为 `v-else-if="activeTab === 'agvs'"`）。
 * `frontend/vite.config.js`：新增 `/media` 代理，使结果图在开发环境可直接显示。
@@ -251,10 +316,26 @@ DeepCrack 参数集中在 `services_supervised.DEEPCRACK_DEFAULTS`：
 > metric-grid / table-wrap / notice / tag` 等类，仅在 `VisionView.vue` 内用 `scoped`
 > 样式补充图片对比区，未引入新的前端依赖。
 
+当前在线检测默认进入“缺陷类型识别 + 本地上传”，上传区支持点击与拖放；内置
+MT/NEU 样本收在“样本演示”折叠区。检测记录页支持类型筛选、分页和详情回看，
+详情同时显示原图、红框结果、类别概率、定位框、参数和拒识信息。
+
+人工检查六类红框：
+
+```powershell
+.\venv\Scripts\python.exe scripts\preview_defect_localization.py
+```
+
+输出为 `runs/vision/defect_preview.jpg`。
+
 ## 9. 已知限制与后续可做
 
-1. 裂纹检测的**定位**指标偏低（平均 IoU 0.14）：黑脊只覆盖裂纹中心线，且部分细微
-   裂纹未定位；如需更高定位精度可换多尺度线检测或加入形态学细化。
+六类模型只有图像级类别标签，没有缺陷框真值。红框是 Grad-CAM 与局部反差的近似
+定位，适合辅助人工复核，不应报告 bbox mAP 或声称达到标注级检测精度。当前也没有
+正常钢材训练集，拒识结果不能替代合格的 normal 分类器或人工质量门。
+
+1. 裂纹定位的平均 IoU 已从 0.1438 提升至 0.2723，但仍受漏定位和标注宽度差异
+   限制；当前最优参数未启用骨架化，后续需要更多同域标注验证更复杂的宽度估计。
 2. 参数在 157 张图片上标定，留出集 F1 0.77，说明小样本下存在一定过拟合；
    扩样本或改用交叉验证会更稳。
 3. 工件识别基于合成数据，真实产线图像需要重新标注与验证；`unknown` 分支目前

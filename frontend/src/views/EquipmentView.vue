@@ -1,23 +1,146 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
 import { api } from '../api'
+import ActionMenu from '../components/ActionMenu.vue'
 
 const emit = defineEmits(['notify'])
 
 const FEATURES = [
-  { key: 'temperature_c', label: '温度 ℃', threshold: 74, color: '#d97934' },
-  { key: 'vibration_mm_s', label: '振动 mm/s', threshold: 3.1, color: '#cf5260' },
-  { key: 'current_a', label: '电流 A', threshold: 6.2, color: '#4f6fd1' },
-  { key: 'spindle_speed_rpm', label: '主轴转速 rpm', threshold: null, color: '#2b9a76' },
-  { key: 'tool_wear', label: '刀具磨损', threshold: 0.78, color: '#8b5bc7' },
+  { key: 'temperature_c', label: '温度 ℃', threshold: 74, color: '#e08a3c' },
+  { key: 'vibration_mm_s', label: '振动 mm/s', threshold: 3.1, color: '#e05a54' },
+  { key: 'current_a', label: '电流 A', threshold: 6.2, color: '#5d86e8' },
+  { key: 'spindle_speed_rpm', label: '主轴转速 rpm', threshold: null, color: '#3fa877' },
+  { key: 'tool_wear', label: '刀具磨损', threshold: 0.78, color: '#9b6fd6' },
 ]
 const STATE_LABELS = { normal: '正常', worn: '磨损', fault: '故障' }
-const STATE_COLORS = { normal: '#2b9a76', worn: '#d2902e', fault: '#cf5260' }
+const STATE_COLORS = { normal: '#3fa877', worn: '#c99a2e', fault: '#d0524a' }
+
+const tools = ref([])
+const nextTaskMinutes = ref(90)
+const toolAdvice = ref(null)
+const lastToolTask = ref(null)
+const sortedTools = computed(() => {
+  const rank = (tool) => (tool.status === 'in_use' ? 0 : tool.status === 'pending_change' ? 1 : 2)
+  return [...tools.value].sort((a, b) => rank(a) - rank(b) || String(a.code).localeCompare(String(b.code)))
+})
+
+const machineSummary = computed(() => {
+  const ids = (item) => item.status === 'in_use' && item.equipment_code
+  const onMachine = tools.value.filter(ids)
+  const offMachine = tools.value.filter((item) => ['changed', 'retired'].includes(item.status))
+  return { onMachine, offMachine }
+})
+
+function isOffMachine(tool) {
+  return ['changed', 'retired'].includes(tool.status)
+}
+
+const toolRecords = ref([])
+const lastReturnTask = ref(null)
+
+async function loadToolRecords() {
+  try {
+    toolRecords.value = await api.toolChanges()
+  } catch (err) {
+    notify(`换刀记录加载失败：${err.message}`, 'error')
+  }
+}
+
+async function loadActiveOrders() {
+  try {
+    const orders = await api.workOrders()
+    activeOrders.value = (orders || []).filter((order) =>
+      ['released', 'in_progress', 'quality_check'].includes(order.status))
+  } catch {
+    activeOrders.value = []
+  }
+}
+
+async function createReturnTask(record) {
+  toolBusy.value = `return-${record.id}`
+  try {
+    const data = await api.toolReturn(record.id)
+    lastReturnTask.value = data.task
+    notify(`已生成旧刀回收任务 ${data.task.task_no}，去调度中心派车`)
+    await loadToolRecords()
+  } catch (err) {
+    notify(err.message, 'error')
+  } finally {
+    toolBusy.value = ''
+  }
+}
+
+const toolBusy = ref('')
+const linkWorkOrderId = ref('')
+const activeOrders = ref([])
+
+async function loadTools() {
+  try {
+    tools.value = await api.equipmentTools()
+  } catch (err) {
+    notify(`刀具列表加载失败：${err.message}`, 'error')
+  }
+}
+
+// 每把刀只露一个主按钮：待换→换刀完成；超阈值→生成配送任务；其余→换刀建议
+function toolPrimary(tool) {
+  if (['changed', 'retired'].includes(tool.status)) return null
+  if (tool.status === 'pending_change') return { key: 'change', label: '换刀完成' }
+  if (tool.wear_alert) return { key: 'dispatch', label: '生成配送任务' }
+  return { key: 'advice', label: '换刀建议' }
+}
+
+function toolMenu(tool) {
+  const items = []
+  if (!toolPrimary(tool)) return items
+  if (toolPrimary(tool).key !== 'advice') items.push({ key: 'advice', label: '查看换刀建议' })
+  if (tool.status === 'pending_change') items.push({ key: 'change', label: '换刀完成' })
+  return items
+}
+
+// 只要不是在待换状态，「生成配送任务」都直接露出来，不用翻菜单
+function showDispatch(tool) {
+  if (!toolPrimary(tool)) return false
+  return tool.status !== 'pending_change' && toolPrimary(tool).key !== 'dispatch'
+}
+
+async function runToolAction(tool, key) {
+  toolBusy.value = `${tool.id}-${key}`
+  try {
+    if (key === 'advice') {
+      const data = await api.toolAdvice(tool.id, nextTaskMinutes.value)
+      toolAdvice.value = { ...data, tool_code: tool.code }
+      notify(`换刀建议：${data.decision_label}`)
+    } else if (key === 'dispatch') {
+      const data = await api.toolDispatch(tool.id, linkWorkOrderId.value || null)
+      lastToolTask.value = data.task
+      toolAdvice.value = null
+      notify(`已生成新刀配送任务 ${data.task.task_no}，去「调度中心」派车`)
+      await Promise.all([loadTools(), loadToolRecords()])
+    } else if (key === 'change') {
+      const data = await api.toolChange(tool.id)
+      toolAdvice.value = null
+      lastToolTask.value = null
+      const record = data.record
+      notify(record
+        ? `换刀完成：${record.old_tool_code} 已换下，${record.new_tool_code} 已装上`
+        : '换刀完成：磨损与寿命已复位')
+      await Promise.all([loadTools(), loadToolRecords()])
+    }
+  } catch (err) {
+    notify(err.message, 'error')
+  } finally {
+    toolBusy.value = ''
+  }
+}
 
 const subTab = ref('diagnose')
 const sourceKind = ref('dataset')
 const scenario = ref('worn')
 const equipmentCode = ref('CNC-01')
+const workOrders = ref([])
+const selectedWorkOrderId = ref('')
 const file = ref(null)
 const objectUrl = ref('')
 const selectedFeature = ref('vibration_mm_s')
@@ -50,7 +173,7 @@ const stateRows = computed(() => {
     label: value.label || STATE_LABELS[key] || key,
     count: value.count || 0,
     ratio: value.ratio || 0,
-    color: STATE_COLORS[key] || '#89979d',
+    color: STATE_COLORS[key] || '#9fb6ab',
   }))
 })
 
@@ -157,6 +280,14 @@ async function loadRecords() {
   }
 }
 
+async function loadWorkOrders() {
+  try {
+    workOrders.value = await api.workOrders()
+  } catch {
+    workOrders.value = []
+  }
+}
+
 async function runDiagnosis() {
   running.value = true
   error.value = ''
@@ -168,16 +299,27 @@ async function runDiagnosis() {
       payload.append('file', file.value)
       payload.append('equipment_code', equipmentCode.value || 'CNC-01')
       payload.append('worn_threshold', String(wornThreshold.value))
+      if (selectedWorkOrderId.value) payload.append('work_order_id', String(selectedWorkOrderId.value))
     } else {
       payload = {
         sample: scenario.value,
         equipment_code: equipmentCode.value || 'CNC-01',
         worn_threshold: wornThreshold.value,
+        work_order_id: selectedWorkOrderId.value || null,
       }
     }
     result.value = await api.equipmentDiagnose(payload)
-    notify(`设备诊断完成：${result.value.predicted_state_label}`)
+    const updates = result.value?.tool_updates || []
+    if (updates.length) {
+      const first = updates[0]
+      notify(`已同步刀具 ${first.code}：磨损 ${(first.new_wear * 100).toFixed(0)}%，剩余 ${first.remaining_minutes.toFixed(0)} 分钟`)
+      await loadTools()
+    }
+    notify(result.value.work_order_no
+      ? `设备诊断完成并已关联工单 ${result.value.work_order_no}`
+      : `设备诊断完成：${result.value.predicted_state_label}`)
     await loadOverview()
+    await loadWorkOrders()
     if (subTab.value === 'records') await loadRecords()
   } catch (err) {
     error.value = err.message
@@ -192,9 +334,21 @@ function openRecords() {
   loadRecords()
 }
 
+const route = useRoute()
+// 深链接：/equipment?tab=tools 直达刀具与换刀
+if (route.query.tab === 'tools') {
+  subTab.value = 'tools'
+  loadTools()
+  loadToolRecords()
+  loadActiveOrders()
+} else if (route.query.tab === 'records') {
+  openRecords()
+}
+
 onMounted(() => {
   loadOverview()
   loadDatasetCompare()
+  loadWorkOrders()
 })
 
 onUnmounted(() => {
@@ -207,11 +361,11 @@ onUnmounted(() => {
     <div class="panel-head">
       <div>
         <div class="panel-title">设备状态监测</div>
-        <div class="panel-desc">任务 6：对温度、振动、电流、转速和刀具磨损进行状态分类与规则告警</div>
       </div>
       <div class="toolbar-right">
         <button class="btn btn-sm" :class="{ 'btn-primary': subTab === 'diagnose' }" @click="subTab = 'diagnose'">在线诊断</button>
         <button class="btn btn-sm" :class="{ 'btn-primary': subTab === 'records' }" @click="openRecords">诊断记录</button>
+        <button class="btn btn-sm" :class="{ 'btn-primary': subTab === 'tools' }" @click="subTab = 'tools'; loadTools(); loadToolRecords(); loadActiveOrders()">刀具与换刀</button>
       </div>
     </div>
 
@@ -228,9 +382,6 @@ onUnmounted(() => {
         <div class="panel-head">
           <div>
             <div class="panel-title">训练数据集对比（worn 类效果）</div>
-            <div class="panel-desc">
-              同一套 LightGBM 流程，只更换训练数据：ai4i 仅 46 条 worn，NASA 铣削 760 条，Figshare 铣削 315 条
-            </div>
           </div>
           <div class="toolbar-right">
             <span v-if="compareBest" class="tag">worn-F1 最优：{{ compareBest }}</span>
@@ -257,33 +408,36 @@ onUnmounted(() => {
                   <td>{{ row.accuracy != null ? (row.accuracy * 100).toFixed(1) + '%' : '--' }}</td>
                   <td>{{ row.macro_f1 ?? '--' }}</td>
                   <td>
-                    <strong :style="{ color: row.dataset === compareBest ? '#2b9a76' : '#5f7179' }">
+                    <strong :style="{ color: row.dataset === compareBest ? 'var(--green)' : 'var(--text-soft)' }">
                       {{ row.worn_f1 ?? '--' }}
                     </strong>
                   </td>
                   <td>{{ row.fault_f1 ?? '--' }}</td>
                 </tr>
                 <tr v-if="!datasetCompare.length">
-                  <td colspan="8"><div class="empty">暂无对比数据（可点右上角「重新对比」）</div></td>
+                  <td colspan="8"><div class="empty">暂无对比数据</div></td>
                 </tr>
               </tbody>
             </table>
-          </div>
-          <div class="notice mt-12">
-            说明：NASA 铣削数据没有温度/转速两列（用常数占位），因此作为**独立磨损数据集**验证方法有效性，
-            不直接并入 ai4i 模型；worn-F1 由 5 折交叉验证的同分布评估得到。
           </div>
         </div>
       </section>
 
       <div v-if="subTab === 'diagnose'" class="grid equipment-grid mt-16">
         <section class="panel">
-          <div class="panel-head"><div><div class="panel-title">数据配置</div><div class="panel-desc">使用内置样例或上传带传感器列的 CSV</div></div></div>
+          <div class="panel-head"><div><div class="panel-title">数据配置</div></div></div>
           <div class="panel-body">
             <div class="form-grid">
               <div class="field">
                 <label>设备编号</label>
                 <input v-model="equipmentCode" class="input" type="text" />
+              </div>
+              <div class="field">
+                <label>关联生产工单（可选）</label>
+                <select v-model="selectedWorkOrderId" class="select">
+                  <option value="">不关联工单</option>
+                  <option v-for="order in workOrders.filter(item => !['completed', 'cancelled'].includes(item.status))" :key="order.id" :value="order.id">{{ order.order_no }} · {{ order.title }} · {{ order.status_display }}</option>
+                </select>
               </div>
               <div class="field">
                 <label>数据来源</label>
@@ -327,7 +481,7 @@ onUnmounted(() => {
 
         <section class="panel">
           <div class="panel-head">
-            <div><div class="panel-title">诊断结果</div><div class="panel-desc">当前状态、传感器趋势与规则告警</div></div>
+            <div><div class="panel-title">诊断结果</div></div>
             <span v-if="result" class="tag">{{ result.predicted_state_label }}</span>
           </div>
           <div class="panel-body">
@@ -337,7 +491,7 @@ onUnmounted(() => {
               <div class="optimization-metric"><span>末样本置信度</span><strong>{{ (result.confidence * 100).toFixed(1) }}%</strong></div>
               <div class="optimization-metric"><span>规则告警</span><strong>{{ result.rule_alerts.length }}</strong></div>
             </div>
-            <div v-else class="empty">请选择样例或上传 CSV 后开始诊断</div>
+            <div v-else class="empty">暂无诊断结果</div>
 
             <div v-if="wornWarning" class="worn-card mt-12" :class="{ alarm: wornWarning.worn_alert }">
               <div class="worn-head">
@@ -358,8 +512,7 @@ onUnmounted(() => {
               </div>
               <div class="worn-foot">
                 <span class="muted small">阈值 {{ wornWarning.worn_threshold }}</span>
-                <span v-if="wornWarning.error" class="small" style="color:#cf5260">{{ wornWarning.error }}</span>
-                <span v-else class="muted small">概率超过阈值即亮红灯（阈值越低越灵敏）</span>
+                <span v-if="wornWarning.error" class="small" style="color: var(--red)">{{ wornWarning.error }}</span>
               </div>
             </div>
 
@@ -370,17 +523,12 @@ onUnmounted(() => {
                 <span class="anomaly-state" :class="{ on: anomalyHigh }">
                   {{ anomalyHigh ? '偏离正常分布' : '接近正常分布' }}
                 </span>
-                <span class="muted small">无需标签 · 用于发现训练集里没有的异常</span>
               </div>
               <div class="anomaly-grid">
                 <div><span class="muted small">最新异常分</span><strong>{{ anomalyInfo.latest_score ?? '--' }}</strong></div>
-                <div><span class="muted small">异常阈值(正常样本99%分位)</span><strong>{{ anomalyInfo.threshold_q95 ?? '--' }}</strong></div>
+                <div><span class="muted small">异常阈值</span><strong>{{ anomalyInfo.threshold_q95 ?? '--' }}</strong></div>
                 <div><span class="muted small">越线点数</span><strong>{{ anomalyInfo.flagged ?? 0 }} / {{ result?.sample_count ?? 0 }}</strong></div>
                 <div><span class="muted small">越线占比</span><strong>{{ ((anomalyInfo.flagged_ratio || 0) * 100).toFixed(1) }}%</strong></div>
-              </div>
-              <div class="anomaly-foot muted small">
-                基准：用同源 <b>{{ anomalyInfo.normal_samples ?? '--' }}</b> 条正常样本训练（{{ anomalyInfo.score_source || 'synthetic' }}）。
-                分数越高越偏离正常；越线占比 0% 表示与正常分布一致，占比越高说明整段越漂移。
               </div>
             </div>
 
@@ -389,7 +537,6 @@ onUnmounted(() => {
                 <select v-model="selectedFeature" class="select">
                   <option v-for="item in FEATURES" :key="item.key" :value="item.key">{{ item.label }}</option>
                 </select>
-                <span class="muted small">展示最近 {{ series.length }} 个采样点</span>
               </div>
               <svg class="equipment-chart" :viewBox="`0 0 ${lineChart.width} ${lineChart.height}`" role="img" aria-label="传感器趋势图">
                 <line
@@ -421,6 +568,159 @@ onUnmounted(() => {
         </section>
       </div>
 
+      <div v-else-if="subTab === 'tools'" class="mt-16">
+        <div class="section-toolbar toolbar-bar">
+          <div class="toolbar-right">
+            <label class="inline-field">
+              下一单需求
+              <input v-model.number="nextTaskMinutes" class="input input-sm" type="number" min="10" step="10" />
+              分钟
+            </label>
+            <label class="inline-field">
+              关联工单
+              <select v-model="linkWorkOrderId" class="select select-sm">
+                <option value="">不关联</option>
+                <option v-for="order in activeOrders" :key="order.id" :value="order.id">{{ order.order_no }}</option>
+              </select>
+            </label>
+            <button class="btn btn-sm" :disabled="toolBusy" @click="loadTools">刷新刀具</button>
+          </div>
+        </div>
+
+        <div class="tool-summary mt-12">
+          <span v-if="machineSummary.onMachine.length">
+            在机：<strong v-for="tool in machineSummary.onMachine" :key="tool.id" class="mono">{{ tool.code }}</strong>
+            <span class="muted">（{{ machineSummary.onMachine.map((item) => item.equipment_code).join('、') }}）</span>
+          </span>
+          <span v-if="machineSummary.offMachine.length" class="muted">
+            已换下：<span class="mono">{{ machineSummary.offMachine.map((item) => item.code).join('、') }}</span>
+            （等待回收/刃磨）
+          </span>
+        </div>
+
+        <div class="grid tool-grid mt-12">
+          <article v-for="tool in sortedTools" :key="tool.id" class="panel tool-card" :class="{ 'tool-card-off': isOffMachine(tool) }">
+            <div class="tool-card-head">
+              <div>
+                <div class="cell-main mono">{{ tool.code }}</div>
+                <div class="cell-sub">{{ tool.name || '未命名刀具' }} · {{ tool.equipment_code || '未装夹' }}</div>
+              </div>
+              <span class="tag" :class="{ danger: tool.wear_alert }">{{ tool.status_display }}</span>
+            </div>
+            <div class="tool-wear">
+              <div class="tool-wear-labels">
+                <span>磨损率</span>
+                <strong :class="{ danger: tool.wear_alert }">{{ (tool.wear_ratio * 100).toFixed(0) }}%</strong>
+              </div>
+              <div class="progress-track">
+                <div class="progress-bar" :class="{ danger: tool.wear_alert }" :style="{ width: `${Math.min(tool.wear_ratio * 100, 100)}%` }"></div>
+                <span class="tool-threshold" :style="{ left: `${Math.min(tool.threshold * 100, 100)}%` }"></span>
+              </div>
+            </div>
+            <div class="tool-metrics">
+              <div><span>剩余寿命</span><strong>{{ tool.remaining_minutes.toFixed(0) }} 分钟</strong></div>
+              <div><span>累计切削</span><strong>{{ tool.used_minutes.toFixed(0) }} / {{ tool.life_minutes.toFixed(0) }}</strong></div>
+              <div><span>上次换刀</span><strong>{{ tool.changed_at ? formatTime(tool.changed_at) : '--' }}</strong></div>
+            </div>
+            <div v-if="isOffMachine(tool)" class="cell-sub mt-12">
+              已下机，磨损 {{ (tool.wear_ratio * 100).toFixed(0) }}% 已归档 · 去向见换刀记录
+            </div>
+            <div v-else class="action-bar mt-12">
+              <button v-if="toolPrimary(tool)" class="btn btn-sm btn-primary"
+                      :disabled="Boolean(toolBusy)"
+                      @click="runToolAction(tool, toolPrimary(tool).key)">
+                {{ toolBusy === `${tool.id}-${toolPrimary(tool).key}` ? '处理中...' : toolPrimary(tool).label }}
+              </button>
+              <button v-if="showDispatch(tool)" class="btn btn-sm"
+                      :disabled="Boolean(toolBusy)"
+                      @click="runToolAction(tool, 'dispatch')">
+                {{ toolBusy === `${tool.id}-dispatch` ? '生成中...' : '生成配送任务' }}
+              </button>
+              <ActionMenu :items="toolMenu(tool)" @select="runToolAction(tool, $event)" />
+            </div>
+          </article>
+          <div v-if="!tools.length" class="empty">暂无刀具档案</div>
+        </div>
+
+        <section v-if="toolAdvice" class="panel mt-16">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">换刀建议 · {{ toolAdvice.tool_code }}</div>
+            </div>
+            <span class="tag" :class="{ danger: toolAdvice.decision !== 'continue' }">{{ toolAdvice.decision_label }}</span>
+          </div>
+          <div class="panel-body">
+            <div class="grid metric-grid">
+              <div class="optimization-metric"><span>剩余寿命</span><strong>{{ toolAdvice.remaining_minutes }} 分钟</strong></div>
+              <div class="optimization-metric"><span>下一单需求</span><strong>{{ toolAdvice.required_minutes }} 分钟</strong></div>
+              <div class="optimization-metric"><span>建议窗口</span><strong>{{ toolAdvice.suggested_window }}</strong></div>
+            </div>
+            <ul v-if="toolAdvice.reasons?.length" class="tool-reasons mt-12">
+              <li v-for="reason in toolAdvice.reasons" :key="reason">{{ reason }}</li>
+            </ul>
+            <div v-if="toolAdvice.decision !== 'continue'" class="action-bar mt-12">
+              <button class="btn btn-sm btn-primary" :disabled="Boolean(toolBusy)"
+                      @click="runToolAction(tools.find((item) => item.code === toolAdvice.tool_code) || tools[0], 'dispatch')">
+                按建议生成配送任务
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section v-if="toolRecords.length" class="panel mt-16">
+          <div class="panel-head">
+            <div>
+              <div class="panel-title">换刀记录</div>
+            </div>
+            <button class="btn btn-sm" :disabled="Boolean(toolBusy)" @click="loadToolRecords">刷新</button>
+          </div>
+          <div class="panel-body">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th><th>设备</th><th>换刀</th><th>旧刀磨损</th>
+                    <th>状态</th><th>操作人</th><th>配送任务</th><th>回收任务</th><th>操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="record in toolRecords" :key="record.id">
+                    <td class="small">{{ formatTime(record.created_at) }}</td>
+                    <td class="cell-main">{{ record.equipment_code || '--' }}</td>
+                    <td><span class="mono">{{ record.old_tool_code }}</span> → <span class="mono strong">{{ record.new_tool_code }}</span></td>
+                    <td>{{ (record.old_wear * 100).toFixed(0) }}%</td>
+                    <td><span class="tag" :class="{ danger: record.status !== 'done' }">{{ record.status_display }}</span></td>
+                    <td>{{ record.operator || '--' }}</td>
+                    <td class="mono small">{{ record.change_task_no || '--' }}</td>
+                    <td class="mono small">{{ record.return_task_no || '--' }}</td>
+                    <td>
+                      <button v-if="record.status === 'done' && !record.return_task_no"
+                              class="btn btn-sm"
+                              :disabled="Boolean(toolBusy)"
+                              @click="createReturnTask(record)">
+                        {{ toolBusy === `return-${record.id}` ? '生成中...' : '生成回收任务' }}
+                      </button>
+                      <span v-else class="muted small">--</span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <div v-if="lastReturnTask" class="notice success mt-12">
+          已生成旧刀回收任务 <strong class="mono">{{ lastReturnTask.task_no }}</strong>
+          （{{ lastReturnTask.pickup_node_detail?.code }} → {{ lastReturnTask.dropoff_node_detail?.code }}），
+          去 <RouterLink class="link-btn" to="/dispatch">调度中心</RouterLink> 派车
+        </div>
+
+        <div v-if="lastToolTask" class="notice success mt-12">
+          已生成配送任务 <strong class="mono">{{ lastToolTask.task_no }}</strong>（{{ lastToolTask.pickup_node_detail?.code }} → {{ lastToolTask.dropoff_node_detail?.code }}），
+          去 <RouterLink class="link-btn" to="/dispatch">调度中心</RouterLink> 勾选它派车
+        </div>
+      </div>
+
       <div v-else class="mt-16">
         <div class="section-toolbar">
           <span class="muted small">共 {{ records.length }} 条诊断记录</span>
@@ -428,10 +728,11 @@ onUnmounted(() => {
         </div>
         <div class="table-wrap">
           <table>
-            <thead><tr><th>ID</th><th>设备</th><th>来源</th><th>样本数</th><th>状态</th><th>置信度</th><th>告警</th><th>时间</th></tr></thead>
+            <thead><tr><th>ID</th><th>工单</th><th>设备</th><th>来源</th><th>样本数</th><th>状态</th><th>置信度</th><th>告警</th><th>时间</th></tr></thead>
             <tbody>
               <tr v-for="record in records" :key="record.id">
                 <td class="mono">{{ record.id }}</td>
+                <td><RouterLink v-if="record.work_order" class="link-btn" :to="{ path: '/work-orders', query: { work_order: record.work_order } }">{{ record.work_order_no }}</RouterLink><span v-else class="muted">--</span></td>
                 <td class="cell-main">{{ record.equipment_code }}</td>
                 <td>{{ record.source_display }}</td>
                 <td>{{ record.sample_count }}</td>
@@ -440,7 +741,7 @@ onUnmounted(() => {
                 <td>{{ record.rule_alerts.length }}</td>
                 <td class="small">{{ formatTime(record.created_at) }}</td>
               </tr>
-              <tr v-if="!records.length"><td colspan="8"><div class="empty">暂无诊断记录</div></td></tr>
+              <tr v-if="!records.length"><td colspan="9"><div class="empty">暂无诊断记录</div></td></tr>
             </tbody>
           </table>
         </div>
@@ -450,39 +751,59 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.tool-grid { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.tool-card { padding: 14px 16px; display: grid; gap: 12px; }
+.tool-card-off { opacity: 0.62; }
+.tool-card-off .progress-bar { background: var(--faint); }
+.tool-summary { display: flex; gap: 16px; flex-wrap: wrap; font-size: 11.5px; color: var(--text-soft); }
+.tool-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.tool-wear-labels { display: flex; align-items: baseline; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+.tool-wear-labels strong { font-size: 15px; color: var(--text); }
+.tool-wear-labels .danger, .tag.danger { color: var(--danger-fg); }
+.progress-track { position: relative; margin-top: 6px; }
+.progress-bar.danger { background: linear-gradient(90deg, #ff8a72, #ff5f5f); }
+.tool-threshold { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text-soft); opacity: 0.65; border-radius: 2px; }
+.tool-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.tool-metrics div { display: grid; gap: 2px; }
+.tool-metrics span { font-size: 10.5px; color: var(--muted); }
+.tool-metrics strong { font-size: 12.5px; }
+.tool-reasons { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: var(--text-soft); font-size: 12px; }
+.inline-field { white-space: nowrap; }
+.inline-field { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); }
+.input-sm { width: 76px; padding: 5px 8px; }
 .equipment-grid { grid-template-columns: minmax(340px, 0.85fr) minmax(0, 1.35fr); align-items: start; }
-.equipment-chart { width: 100%; min-height: 250px; margin-top: 4px; border-radius: 10px; background: #f8faf9; border: 1px solid #e1e8e5; }
-.chart-grid { stroke: #e2e9e6; stroke-width: 1; }
+.equipment-chart { width: 100%; min-height: 250px; margin-top: 4px; border-radius: 10px; background: var(--chart-bg); border: 1px solid var(--line); }
+.chart-grid { stroke: var(--chart-grid); stroke-width: 1; }
 .state-bars { display: grid; gap: 9px; }
-.state-bar-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) 40px; gap: 10px; align-items: center; color: #5f7179; font-size: 11px; }
+.state-bar-row { display: grid; grid-template-columns: 56px minmax(0, 1fr) 40px; gap: 10px; align-items: center; color: var(--text-soft); font-size: 11px; }
 @media (max-width: 980px) { .equipment-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* ---- 磨损（worn）预警卡片 ---- */
-.worn-card { border: 1px solid #e1e8e5; border-radius: 10px; padding: 12px 14px; background: #f8faf9; display: grid; gap: 9px; }
-.worn-card.alarm { border-color: #f0b4bb; background: #fdf3f4; }
+.worn-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--fill-1); display: grid; gap: 9px; }
+.worn-card.alarm { border-color: var(--tint-red-line); background: color-mix(in srgb, var(--red) 9%, transparent); }
 .worn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.worn-lamp { width: 11px; height: 11px; border-radius: 50%; background: #2b9a76; box-shadow: 0 0 0 3px rgba(43,154,118,.15); }
-.worn-lamp.on { background: #cf5260; box-shadow: 0 0 0 3px rgba(207,82,96,.2); animation: worn-blink 1.2s infinite; }
-.worn-state { font-size: 11px; color: #2b9a76; }
-.worn-state.on { color: #cf5260; font-weight: 600; }
-.worn-score-row { display: grid; grid-template-columns: 60px minmax(0,1fr) 48px; gap: 10px; align-items: center; font-size: 12px; }
-.worn-track { position: relative; height: 10px; border-radius: 6px; background: #e8efec; overflow: hidden; }
-.worn-fill { height: 100%; border-radius: 6px; background: linear-gradient(90deg, #2b9a76, #d2902e 60%, #cf5260); transition: width .3s ease; }
-.worn-threshold-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: #34495e; opacity: .55; }
+.worn-lamp { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(85, 224, 140, 0.16), 0 0 10px rgba(85, 224, 140, 0.5); }
+.worn-lamp.on { background: var(--red); box-shadow: 0 0 0 3px rgba(255, 122, 114, 0.2), 0 0 12px rgba(255, 122, 114, 0.55); animation: worn-blink 1.2s infinite; }
+.worn-state { font-size: 11px; color: var(--green); }
+.worn-state.on { color: var(--red); font-weight: 600; }
+.worn-score-row { display: grid; grid-template-columns: 60px minmax(0,1fr) 48px; gap: 10px; align-items: center; font-size: 12px; color: var(--text-soft); }
+.worn-track { position: relative; height: 10px; border-radius: 6px; background: var(--track-bg); overflow: hidden; }
+.worn-fill { height: 100%; border-radius: 6px; background: linear-gradient(90deg, #55e08c, #f3c04b 60%, #ff7a72); transition: width .3s ease; }
+.worn-threshold-mark { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--text-soft); opacity: .55; }
 .worn-foot { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 @keyframes worn-blink { 0%,100% { opacity: 1 } 50% { opacity: .45 } }
 
 /* ---- 无监督异常（PyOD ECOD）卡片 ---- */
-.anomaly-card { border: 1px solid #e1e8e5; border-radius: 10px; padding: 12px 14px; background: #f7f9fb; display: grid; gap: 9px; }
-.anomaly-card.alarm { border-color: #f2d3a8; background: #fdf8f1; }
+.anomaly-card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; background: var(--fill-1); display: grid; gap: 9px; }
+.anomaly-card.alarm { border-color: var(--tint-amber-line); background: color-mix(in srgb, var(--amber) 9%, transparent); }
 .anomaly-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
-.anomaly-lamp { width: 11px; height: 11px; border-radius: 50%; background: #2b9a76; box-shadow: 0 0 0 3px rgba(43,154,118,.15); }
-.anomaly-lamp.on { background: #d2902e; box-shadow: 0 0 0 3px rgba(210,144,46,.2); }
-.anomaly-state { font-size: 11px; color: #2b9a76; }
-.anomaly-state.on { color: #b8791f; font-weight: 600; }
+.anomaly-lamp { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px rgba(85, 224, 140, 0.16), 0 0 10px rgba(85, 224, 140, 0.5); }
+.anomaly-lamp.on { background: var(--amber); box-shadow: 0 0 0 3px rgba(243, 192, 75, 0.2), 0 0 12px rgba(243, 192, 75, 0.5); }
+.anomaly-state { font-size: 11px; color: var(--green); }
+.anomaly-state.on { color: var(--amber); font-weight: 600; }
 .anomaly-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
 .anomaly-grid > div { display: grid; gap: 2px; font-size: 12px; }
-.anomaly-grid strong { font-size: 15px; color: #2f3d44; }
-.anomaly-foot { line-height: 1.5; }
+.anomaly-grid strong { font-size: 15px; color: var(--text); font-variant-numeric: tabular-nums; }
 @media (max-width: 980px) { .anomaly-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.inline-field .select { width: 150px; }
 </style>
